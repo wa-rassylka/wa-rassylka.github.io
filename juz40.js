@@ -498,6 +498,8 @@ function sendToPanel() {
         contact: settings.method === 'phone-only' ? '' : `${prefix} ${r.lastname}`.trim(),
         startsWith: r.who === 'student',
         prefer: r.firstname.split(' ')[0] || null,
+        first: r.firstname.split(' ')[0] || '',
+        last: r.lastname.split(' ')[0] || '',
         phone: settings.method === 'contact-only' ? '' : r.phone,
         method: settings.method,
         message: r.message,

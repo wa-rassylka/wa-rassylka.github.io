@@ -15,10 +15,25 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const norm = (s) => (s || '').toLocaleUpperCase('kk').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   const compact = (s) => (s || '').toLocaleUpperCase('kk').replace(/[^\p{L}\p{N}]+/gu, '');
+  const FOLD = { Ә: 'А', Ғ: 'Г', Қ: 'К', Ң: 'Н', Ө: 'О', Ұ: 'У', Ү: 'У', Һ: 'Х', І: 'И', Ё: 'Е', Й: 'И' };
+  const fold = (s) => norm(s).replace(/[ӘҒҚҢӨҰҮҺІЁЙ]/g, (c) => FOLD[c]);
+  const titleCore = (s) => fold((s || '').split('|')[0]);
+  const sameTitle = (a, b) => !!fold(a) && fold(a) === fold(b);
+  const hasWords = (title, words) => {
+    const t = ' ' + titleCore(title) + ' ';
+    return words.filter(Boolean).every((w) => t.includes(' ' + fold(w) + ' '));
+  };
+  const onlyDigits = (s) => !/\p{L}/u.test(s || '') && /\d{6,}/.test((s || '').replace(/\D/g, ''));
+  let groupTitles = new Set();
 
-  async function waOpenContact(query, mustInclude, prefer, startsWith = false) {
+  async function waOpenContact(query, mustInclude, prefer, startsWith = false, exact = false) {
     const wanted = mustInclude.map(norm);
-    const fits = (t) => (startsWith ? norm(t).startsWith(wanted[0]) : wanted.every((w) => norm(t).includes(w)));
+    const fits = (t) => {
+      if (groupTitles.has(fold(t))) return false;
+      if (exact) return sameTitle(t, mustInclude[0]);
+      if (startsWith ? !norm(t).startsWith(wanted[0]) : !wanted.every((w) => norm(t).includes(w))) return false;
+      return !prefer || hasWords(t, [prefer]);
+    };
     if (!(await waSearch(query))) return { ok: false, reason: 'WhatsApp іздеу жолы табылмады' };
     let matches = [];
     for (let i = 0; i < 10 && !matches.length; i++) {
@@ -30,20 +45,24 @@
         return fits(m.title);
       }).map((m) => m.el);
     }
-    if (!matches.length) return { ok: false, reason: 'контакт табылмады' };
-    const pick = (prefer && matches.find((el) => norm(el.getAttribute('title')).includes(norm(prefer)))) || matches[0];
-    if (matches.length > 1 && !(prefer && norm(pick.getAttribute('title')).includes(norm(prefer)))) {
+    if (!matches.length) return { ok: false, reason: 'аты-жөні дәл сәйкес келетін жеке чат табылмады' };
+    if (matches.length > 1) {
       return { ok: false, reason: 'бірнеше контакт сәйкес келді: ' + matches.map((m) => m.getAttribute('title')).join(' / ') };
     }
+    const pick = matches[0];
     const pickTitle = pick.getAttribute('title').trim();
-    clickRow(pick.closest('[role="gridcell"]') || pick.closest('[role="listitem"], [role="row"]') || pick);
+    clickRow(pick);
+    return waConfirmOpened(pickTitle);
+  }
+
+  async function waConfirmOpened(title) {
     for (let i = 0; i < 40; i++) {
       await sleep(150);
       const compose = document.querySelector('#main footer [contenteditable="true"]');
-      if (compose && norm(chatTitle()) === norm(pickTitle)) {
-        await sleep(250);
-        if (isGroupChat()) return { ok: false, reason: 'бұл топ чаты — жіберілмеді' };
-        return { ok: true, title: pickTitle };
+      if (compose && sameTitle(chatTitle(), title)) {
+        const kind = await waChatKind();
+        if (kind !== 'personal') return { ok: false, reason: kind === 'group' ? 'бұл топ чаты — жіберілмеді' : 'жеке чат екені расталмады — жіберілмеді' };
+        return { ok: true, title };
       }
     }
     return { ok: false, reason: 'чат ашылмады немесе басқа чат ашылды' };
@@ -82,38 +101,62 @@
       await sleep(500);
       found = resultRows();
     }
+    found = found.filter((f) => !groupTitles.has(fold(f.title)));
     if (!found.length) return { ok: false, reason: 'нөмір бойынша жеке чат табылмады' };
     if (found.length > 1) return { ok: false, reason: 'нөмір бойынша бірнеше чат шықты: ' + found.map((f) => f.title).join(' / ') };
     const { el, title } = found[0];
-    clickRow(el.closest('[role="gridcell"]') || el.closest('[role="row"], [role="listitem"]') || el);
-    for (let i = 0; i < 40; i++) {
-      await sleep(150);
-      const compose = document.querySelector('#main footer [contenteditable="true"]');
-      if (compose && norm(chatTitle()) === norm(title)) {
-        await sleep(250);
-        if (isGroupChat()) return { ok: false, reason: 'бұл топ чаты — жіберілмеді' };
-        return { ok: true, title };
-      }
-    }
-    return { ok: false, reason: 'нөмір бойынша чат ашылмады' };
+    clickRow(el);
+    return waConfirmOpened(title);
   }
 
 
   function chatTitle() {
     const h = document.querySelector('#main header');
     if (!h) return '';
-    const t = h.querySelector('span[title][dir="auto"]') || h.querySelector('span[dir="auto"]');
-    return ((t && (t.getAttribute('title') || t.textContent)) || h.innerText.split('\n')[0] || '').trim();
+    const t = h.querySelector('span[dir="auto"]');
+    return ((t && t.textContent) || h.innerText.split('\n')[0] || '').trim();
+  }
+
+  const GROUP_RE = /групп|group|топ туралы|топ мүше|админ|admin|участник|participant|мүшелер/i;
+  const PERSONAL_RE = /данные контакта|contact info|контакт туралы|контакт деректер|в сети|online|желіде|был\(а\)|была|был |last seen|соңғы рет|печатает|typing|жазып жатыр|записывает|recording|бизнес-аккаунт|business account/i;
+
+  function chatKindNow() {
+    const main = document.querySelector('#main');
+    if (!main) return 'none';
+    if (main.querySelector('[data-id*="@g.us"]')) return 'group';
+    const h = main.querySelector('header');
+    if (!h) return 'none';
+    const title = chatTitle();
+    if (groupTitles.has(fold(title))) return 'group';
+    const lines = h.innerText.split('\n').map((l) => l.trim()).filter(Boolean).slice(1);
+    if (lines.some((l) => GROUP_RE.test(l) || /^(Вы|You|Сіз),\s/.test(l) || l.split(',').length >= 3)) return 'group';
+    if ([...main.querySelectorAll('[data-pre-plain-text]')].some((e) => /^\[[^\]]*\]\s*~/.test(e.getAttribute('data-pre-plain-text') || ''))) return 'group';
+    const icons = [...h.querySelectorAll('svg title, [data-icon]')].map((e) => e.textContent || e.getAttribute('data-icon') || '');
+    if (lines.some((l) => PERSONAL_RE.test(l)) || icons.some((x) => /(^|-)call$|voice-call|audio-call/.test(x))) return 'personal';
+    return 'unknown';
+  }
+
+  async function waChatKind() {
+    let kind = 'unknown';
+    for (let i = 0; i < 12; i++) {
+      kind = chatKindNow();
+      if (kind === 'group') return kind;
+      if (kind === 'personal' && i >= 2) return kind;
+      await sleep(150);
+    }
+    return kind;
   }
 
   function isGroupChat() {
-    const main = document.querySelector('#main');
-    if (!main) return false;
-    if (main.querySelector('[data-id*="@g.us"]')) return true;
-    const h = main.querySelector('header');
-    const lines = (h ? h.innerText : '').split('\n').map((l) => l.trim()).filter(Boolean);
-    if (lines.some((l) => /данные группы|данных группы|group info|топ туралы/i.test(l))) return true;
-    if (lines.slice(1).some((l) => /^(Вы|You|Сіз),\s/.test(l) || l.split(',').length >= 3)) return true;
+    return chatKindNow() === 'group';
+  }
+
+  function rowIsGroup(r) {
+    const t = r.querySelector('span[title][dir="auto"]');
+    if (t && groupTitles.has(fold(t.getAttribute('title')))) return true;
+    const sec = r.querySelector('[data-testid="cell-frame-secondary"]');
+    if (sec && [...sec.querySelectorAll('span')].some((s) => !s.children.length && /^:\s*$/.test(s.textContent))) return true;
+    if (r.querySelector('[data-icon="default-group"], [data-icon="default-group-refreshed"]')) return true;
     return false;
   }
 
@@ -127,26 +170,29 @@
         if (label) inGroups = /групп|group|топ/i.test(label);
         continue;
       }
-      if (inGroups) continue;
+      if (inGroups || rowIsGroup(r)) continue;
       out.push({ row: r, title: t.getAttribute('title').trim(), el: t });
     }
     return out;
   }
 
-  function clickRow(target) {
-    for (const type of ['mousedown', 'mouseup', 'click']) {
-      target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
-    }
+  function clickRow(titleEl) {
+    const target = titleEl.querySelector('span') || titleEl;
+    target.scrollIntoView({ block: 'nearest' });
+    const b = target.getBoundingClientRect();
+    const o = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: b.left + Math.min(20, b.width / 2), clientY: b.top + b.height / 2 };
+    target.dispatchEvent(new PointerEvent('pointerdown', { ...o, buttons: 1, pointerType: 'mouse', isPrimary: true }));
+    target.dispatchEvent(new MouseEvent('mousedown', { ...o, buttons: 1, detail: 1 }));
+    target.dispatchEvent(new PointerEvent('pointerup', { ...o, buttons: 0, pointerType: 'mouse', isPrimary: true }));
+    target.dispatchEvent(new MouseEvent('mouseup', { ...o, buttons: 0, detail: 1 }));
+    target.dispatchEvent(new MouseEvent('click', { ...o, buttons: 0, detail: 1 }));
   }
 
-  async function waSendInOpenChat(text, expectHeader, startsWith = false) {
-    const headerOk = () => {
-      if (isGroupChat()) return false;
-      if (!expectHeader) return true;
-      const t = norm(chatTitle());
-      return !!t && (startsWith ? t.startsWith(norm(expectHeader)) : t.includes(norm(expectHeader)));
-    };
-    if (isGroupChat()) return { ok: false, reason: 'бұл топ чаты — жіберілмеді' };
+  async function waSendInOpenChat(text, expectTitle) {
+    const headerOk = () => chatKindNow() !== 'group' && sameTitle(chatTitle(), expectTitle);
+    if (!expectTitle) return { ok: false, reason: 'алушы белгісіз — жіберілмеді' };
+    const kind = await waChatKind();
+    if (kind !== 'personal') return { ok: false, reason: kind === 'group' ? 'бұл топ чаты — жіберілмеді' : 'жеке чат екені расталмады — жіберілмеді' };
     const getCompose = () => document.querySelector('#main footer [contenteditable="true"]');
     const clear = (el) => {
       el.focus();
@@ -165,8 +211,15 @@
       await sleep(80);
     }
     if (compose.innerText.trim()) return { ok: false, reason: 'чатта бұрыннан жазылған мәтін тұр, жіберілмеді' };
-    document.execCommand('insertText', false, text);
-    await sleep(120);
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    compose.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    await sleep(200);
+    if (!getCompose()?.innerText.trim() && !text.includes('\n')) {
+      getCompose()?.focus();
+      document.execCommand('insertText', false, text);
+      await sleep(150);
+    }
     compose = getCompose();
     if (!compose || compact(compose.innerText) !== compact(text)) {
       if (compose) clear(compose);
@@ -178,8 +231,11 @@
     }
     const rowsBefore = document.querySelectorAll('#main [role="row"]').length;
     const sendIcon = document.querySelector('#main footer [data-icon="send"], #main footer [data-icon="wds-ic-send-filled"], #main footer button[aria-label="Отправить"], #main footer button[aria-label="Send"], #main footer button[aria-label="Жіберу"]');
-    if (sendIcon) (sendIcon.closest('button') || sendIcon).click();
-    else compose.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+    if (!sendIcon) {
+      clear(compose);
+      return { ok: false, reason: 'жіберу батырмасы табылмады, жіберілмеді' };
+    }
+    (sendIcon.closest('button') || sendIcon).click();
     const head = compact(text).slice(0, 30);
     for (let i = 0; i < 80; i++) {
       await sleep(75);
@@ -192,27 +248,80 @@
 
 
   const nameOf = (b) => [...b.querySelectorAll('span')].filter((s) => !s.children.length).map((s) => s.textContent.trim()).find(Boolean);
+  const chips = () => [...document.querySelectorAll('#side button[id^="label_item"], #side [role="tab"][id^="label_item"]')];
+  const selectedChip = () => chips().find((b) => b.getAttribute('aria-selected') === 'true');
+  const isGroupsChip = (b) => !b.querySelector('[style*="background-color"]') && /^(группы|groups|топтар)$/i.test(nameOf(b) || '');
 
-  async function waGetLists() {
+  async function waShowAll() {
     await waClearSearch();
     const all = document.getElementById('all-filter');
     if (all && all.getAttribute('aria-selected') !== 'true') {
       all.click();
-      await sleep(800);
+      for (let i = 0; i < 10 && all.getAttribute('aria-selected') !== 'true'; i++) await sleep(200);
+      await sleep(500);
     }
+  }
+
+  async function waScrollTitles(onRow) {
+    const pane = document.querySelector('#pane-side');
+    if (!pane) return;
+    pane.scrollTop = 0;
+    await sleep(600);
+    for (let i = 0; i < 200; i++) {
+      pane.querySelectorAll('[role="row"]').forEach(onRow);
+      const before = pane.scrollTop;
+      pane.scrollTop += pane.clientHeight * 0.7;
+      await sleep(450);
+      if (pane.scrollTop === before) break;
+    }
+    pane.querySelectorAll('[role="row"]').forEach(onRow);
+    pane.scrollTop = 0;
+  }
+
+  async function waLoadGroups() {
+    await waShowAll();
+    const chip = chips().find(isGroupsChip);
+    if (!chip) return false;
+    chip.click();
+    for (let i = 0; i < 15 && chip.getAttribute('aria-selected') !== 'true'; i++) await sleep(200);
+    if (chip.getAttribute('aria-selected') !== 'true') return false;
+    await sleep(700);
+    const found = new Set();
+    await waScrollTitles((row) => {
+      const t = row.querySelector('span[title][dir="auto"]');
+      if (t) found.add(fold(t.getAttribute('title')));
+    });
+    found.forEach((t) => groupTitles.add(t));
+    await waShowAll();
+    return true;
+  }
+
+  async function waGetLists() {
+    await waShowAll();
     const out = [];
-    document.querySelectorAll('[aria-label="chat-list-filters"] button[id^="label_item"]').forEach((b) => {
+    chips().forEach((b) => {
       if (!b.querySelector('[style*="background-color"]')) return;
       const name = nameOf(b);
       if (name && !out.includes(name)) out.push(name);
     });
+    const more = document.getElementById('additional-filters');
+    if (more) {
+      more.click();
+      await sleep(600);
+      document.querySelectorAll('[role="menuitemcheckbox"]').forEach((b) => {
+        const name = nameOf(b);
+        if (name && !out.includes(name)) out.push(name);
+      });
+      if (document.querySelector('[role="menuitemcheckbox"]')) more.click();
+      await sleep(300);
+    }
     return out;
   }
 
   async function waSelectList(name, force = false) {
     const selected = () => {
-      const s = document.querySelector('[aria-label="chat-list-filters"] [aria-selected="true"]');
-      return s && nameOf(s) === name;
+      const s = selectedChip();
+      return !!s && nameOf(s) === name;
     };
     await waClearSearch();
     if (selected() && !force) return { ok: true };
@@ -224,7 +333,7 @@
       await sleep(500);
     }
     const allCount = rowCount();
-    const chip = [...document.querySelectorAll('[aria-label="chat-list-filters"] button[role="tab"]')].find((b) => nameOf(b) === name);
+    const chip = chips().find((b) => nameOf(b) === name);
     if (chip) {
       chip.click();
     } else {
@@ -249,30 +358,24 @@
   }
 
   async function waListMembers(name) {
-    const pane = document.querySelector('#pane-side');
-    if (!pane) return [];
     const found = new Map();
-    pane.scrollTop = 0;
-    await sleep(600);
-    for (let i = 0; i < 200; i++) {
-      pane.querySelectorAll('[role="row"]').forEach((row) => {
-        const t = row.querySelector('span[title][dir="auto"]');
-        if (!t) return;
-        const title = t.getAttribute('title').trim();
-        if (!found.has(title)) {
-          const labels = [...row.querySelectorAll('span[title]')].map((e) => e.getAttribute('title').trim());
-          found.set(title, { title, labeled: labels.includes(name) });
-        }
-      });
-      const before = pane.scrollTop;
-      pane.scrollTop += pane.clientHeight * 0.7;
-      await sleep(450);
-      if (pane.scrollTop === before) break;
-    }
-    pane.scrollTop = 0;
-    const list = [...found.values()];
+    let skipped = 0;
+    await waScrollTitles((row) => {
+      const t = row.querySelector('span[title][dir="auto"]');
+      if (!t) return;
+      const title = t.getAttribute('title').trim();
+      if (found.has(title)) return;
+      if (rowIsGroup(row)) {
+        found.set(title, null);
+        skipped++;
+        return;
+      }
+      const pills = [...row.querySelectorAll('[data-testid^="label-pill"], span[title]')].map((e) => (e.getAttribute('title') || e.textContent || '').trim());
+      found.set(title, { title, labeled: pills.some((p) => norm(p) === norm(name)) });
+    });
+    const list = [...found.values()].filter(Boolean);
     const labeled = list.filter((m) => m.labeled);
-    return labeled.length ? labeled : list;
+    return { members: labeled.length ? labeled : list, skipped };
   }
 
   async function waOpenFromList(title) {
@@ -302,20 +405,9 @@
       }
     }
     if (!row) return { ok: false, reason: 'тізімнен чат табылмады' };
-    row.scrollIntoView({ block: 'nearest' });
-    await sleep(30);
-    const titleEl = row.querySelector('span[title][dir="auto"]');
-    clickRow((titleEl && titleEl.closest('[role="gridcell"]')) || row);
-    for (let i = 0; i < 80; i++) {
-      await sleep(75);
-      const compose = document.querySelector('#main footer [contenteditable="true"]');
-      if (norm(chatTitle()) === norm(title)) {
-        await sleep(250);
-        if (isGroupChat()) return { ok: false, reason: 'бұл топ чаты — жіберілмеді' };
-        return compose ? { ok: true } : { ok: false, reason: 'бұл чатқа жазу мүмкін емес' };
-      }
-    }
-    return { ok: false, reason: 'чат ашылмады' };
+    if (rowIsGroup(row)) return { ok: false, reason: 'бұл топ чаты — жіберілмеді' };
+    clickRow(row.querySelector('span[title][dir="auto"]'));
+    return waConfirmOpened(title);
   }
 
   const DEFAULT_TEMPLATE = 'Қайырлы кеш☺️ Балаңыз {аты} мына тапсырманы тапсырмаған: №7 Конспект (дедлайн өткеніне 1 күн). Тапсырманы бүгіннен қалдырмай орындауы қажет, әйтпесе басқа оқушылардан артта қалып, тақырыпты дұрыс түсінбей қалуы мүмкін. Тапсырманы бүгіннен қалдырмай орындауын қадағалап жіберсеңіз!';
@@ -654,6 +746,13 @@ input[type=checkbox]:checked::after { transform: translateY(-1px) rotate(45deg) 
   }
 
   function setRows(list) {
+    const seen = new Set();
+    list = list.filter((r) => {
+      const k = r.kind + ':' + fold(r.target || r.label);
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
     const today = kzDate(new Date());
     const sent = new Set(sentLog().filter((e) => e.date === today).map((e) => e.key));
     rows = list.map((r) => {
@@ -782,9 +881,11 @@ input[type=checkbox]:checked::after { transform: translateY(-1px) rotate(45deg) 
     $('loadMembers').disabled = true;
     toast(`«${name}» жиналуда…`, 0);
     try {
+      await waLoadGroups();
       const sel = await waSelectList(name, true);
       if (!sel.ok) return toast(sel.reason);
-      const members = await waListMembers(name);
+      const { members, skipped } = await waListMembers(name);
+      if (skipped) setTimeout(() => toast(`${skipped} топ чаты тізімнен алынып тасталды`, 3500), 2300);
       membersList = name;
       setRows(members.map((m) => {
         const nm = nameFromTitle(m.title);
@@ -819,9 +920,9 @@ input[type=checkbox]:checked::after { transform: translateY(-1px) rotate(45deg) 
       if (!sel.ok) return sel;
       let opened = await waOpenFromList(r.target);
       let via = `«${r.list}» тізімінен`;
-      if (!opened.ok && /табылмады/.test(opened.reason)) {
+      if (!opened.ok && /табылмады/.test(opened.reason) && !/топ/.test(opened.reason)) {
         const core = r.target.replace(/[^\p{L}\p{N}\s|-]+/gu, ' ').replace(/\s+/g, ' ').trim();
-        opened = await waOpenContact(core, [core], core);
+        opened = await waOpenContact(core, [r.target], null, false, true);
         via = 'іздеу арқылы';
       }
       if (!opened.ok) return opened;
@@ -829,10 +930,10 @@ input[type=checkbox]:checked::after { transform: translateY(-1px) rotate(45deg) 
       return { ...(await waSendInOpenChat(r.message, r.target)), via };
     }
     if (r.kind === 'contact') {
-      const opened = await waOpenContact(r.target, [r.target], r.target);
+      const opened = await waOpenContact(r.target, [r.target], null, false, true);
       if (!opened.ok) return opened;
       if (dry) return { ok: true, via: `«${opened.title}»` };
-      return { ...(await waSendInOpenChat(r.message, r.target)), via: `«${opened.title}»` };
+      return { ...(await waSendInOpenChat(r.message, opened.title)), via: `«${opened.title}»` };
     }
     if (r.kind === 'phone') {
       const opened = await waOpenByPhone(r.target);
@@ -841,18 +942,24 @@ input[type=checkbox]:checked::after { transform: translateY(-1px) rotate(45deg) 
       return { ...(await waSendInOpenChat(r.message, opened.title)), via: `«${opened.title}»` };
     }
     let res = { ok: false, reason: 'контакт та, нөмір де жоқ' };
+    const first = (r.first || r.prefer || '').split(' ')[0];
+    const last = r.last || (r.label || '').split(' ')[0];
     if (r.contact && r.method !== 'phone-only') {
-      res = await waOpenContact(r.contact, [r.contact], r.prefer || null, !!r.startsWith);
+      if (!first) return { ok: false, reason: 'оқушының аты белгісіз — жіберілмеді' };
+      res = await waOpenContact(r.contact, [r.contact], first, !!r.startsWith);
       if (res.ok) {
         const via = `«${res.title}»`;
         if (dry) return { ok: true, via };
-        return { ...(await waSendInOpenChat(r.message, r.contact, !!r.startsWith)), via };
+        return { ...(await waSendInOpenChat(r.message, res.title)), via };
       }
     }
     if (r.phone && r.method !== 'contact-only') {
-      const first = res.reason;
+      const firstReason = res.reason;
       const opened = await waOpenByPhone(r.phone);
-      if (!opened.ok) return { ok: false, reason: r.contact ? `${first}; ${opened.reason}` : opened.reason };
+      if (!opened.ok) return { ok: false, reason: r.contact ? `${firstReason}; ${opened.reason}` : opened.reason };
+      const t = titleCore(opened.title);
+      const wrongPerson = !onlyDigits(opened.title) && (!hasWords(opened.title, [last]) || (r.who === 'student' ? /^АА /.test(t) : false));
+      if (wrongPerson) return { ok: false, reason: `нөмірдегі чат «${opened.title}» — аты-жөні сәйкес емес, жіберілмеді` };
       const via = `нөмір ${'…' + r.phone.slice(-4)}`;
       if (dry) return { ok: true, via };
       return { ...(await waSendInOpenChat(r.message, opened.title)), via };
@@ -873,8 +980,9 @@ input[type=checkbox]:checked::after { transform: translateY(-1px) rotate(45deg) 
     $('stop').disabled = false;
     let ok = 0;
     let fail = 0;
-    setProgress(0, todo.length, 0, 0, dry ? 'Тексерілуде…' : 'Жіберілуде…');
+    setProgress(0, todo.length, 0, 0, 'Топ чаттары тексерілуде…');
     try {
+      await waLoadGroups();
       for (let k = 0; k < todo.length && !stopRequested; k++) {
         const [r, i] = todo[k];
         setProgress(k, todo.length, ok, fail, `${k + 1} / ${todo.length} · ${r.label}`);

@@ -154,6 +154,7 @@
   function rowIsGroup(r) {
     const t = r.querySelector('span[title][dir="auto"]');
     if (t && groupTitles.has(fold(t.getAttribute('title')))) return true;
+    if (t && t.getAttribute('title').split(',').length >= 3) return true;
     const sec = r.querySelector('[data-testid="cell-frame-secondary"]');
     if (sec && [...sec.querySelectorAll('span')].some((s) => !s.children.length && /^:\s*$/.test(s.textContent))) return true;
     if (r.querySelector('[data-icon="default-group"], [data-icon="default-group-refreshed"]')) return true;
@@ -194,10 +195,22 @@
     const kind = await waChatKind();
     if (kind !== 'personal') return { ok: false, reason: kind === 'group' ? 'бұл топ чаты — жіберілмеді' : 'жеке чат екені расталмады — жіберілмеді' };
     const getCompose = () => document.querySelector('#main footer [contenteditable="true"]');
-    const clear = (el) => {
+    const selectIn = (el) => {
       el.focus();
-      document.execCommand('selectAll', false);
-      document.execCommand('delete', false);
+      const sel = getSelection();
+      sel.removeAllRanges();
+      const rg = document.createRange();
+      rg.selectNodeContents(el);
+      sel.addRange(rg);
+    };
+    const clear = async (el) => {
+      for (let i = 0; i < 4 && el.innerText.trim(); i++) {
+        selectIn(el);
+        await sleep(120);
+        if (i % 2 === 0) el.dispatchEvent(new InputEvent('beforeinput', { inputType: 'deleteContentBackward', bubbles: true, cancelable: true }));
+        else document.execCommand('delete', false);
+        await sleep(200);
+      }
     };
     if (!headerOk()) return { ok: false, reason: 'ашық чат басқа адамдікі, жіберілмеді' };
     await sleep(250);
@@ -207,8 +220,8 @@
     await sleep(60);
     if (!compose.contains(document.activeElement)) return { ok: false, reason: 'хабарлама жолына кіру мүмкін болмады' };
     for (let i = 0; i < 3 && compose.innerText.trim(); i++) {
-      clear(compose);
-      await sleep(80);
+      await clear(compose);
+      await sleep(250);
     }
     if (compose.innerText.trim()) return { ok: false, reason: 'чатта бұрыннан жазылған мәтін тұр, жіберілмеді' };
     const dt = new DataTransfer();
@@ -222,17 +235,17 @@
     }
     compose = getCompose();
     if (!compose || compact(compose.innerText) !== compact(text)) {
-      if (compose) clear(compose);
+      if (compose) await clear(compose);
       return { ok: false, reason: 'мәтін дұрыс жазылмады, жіберілмеді' };
     }
     if (!headerOk()) {
-      clear(compose);
+      await clear(compose);
       return { ok: false, reason: 'чат ауысып кетті, жіберілмеді' };
     }
     const rowsBefore = document.querySelectorAll('#main [role="row"]').length;
     const sendIcon = document.querySelector('#main footer [data-icon="send"], #main footer [data-icon="wds-ic-send-filled"], #main footer button[aria-label="Отправить"], #main footer button[aria-label="Send"], #main footer button[aria-label="Жіберу"]');
     if (!sendIcon) {
-      clear(compose);
+      await clear(compose);
       return { ok: false, reason: 'жіберу батырмасы табылмады, жіберілмеді' };
     }
     (sendIcon.closest('button') || sendIcon).click();
@@ -248,16 +261,17 @@
 
 
   const nameOf = (b) => [...b.querySelectorAll('span')].filter((s) => !s.children.length).map((s) => s.textContent.trim()).find(Boolean);
+  const isOn = (b) => !!b && (b.getAttribute('aria-selected') === 'true' || b.getAttribute('aria-pressed') === 'true' || b.getAttribute('aria-checked') === 'true');
   const chips = () => [...document.querySelectorAll('#side button[id^="label_item"], #side [role="tab"][id^="label_item"]')];
-  const selectedChip = () => chips().find((b) => b.getAttribute('aria-selected') === 'true');
+  const selectedChip = () => chips().find((b) => isOn(b));
   const isGroupsChip = (b) => !b.querySelector('[style*="background-color"]') && /^(группы|groups|топтар)$/i.test(nameOf(b) || '');
 
   async function waShowAll() {
     await waClearSearch();
     const all = document.getElementById('all-filter');
-    if (all && all.getAttribute('aria-selected') !== 'true') {
+    if (all && !isOn(all)) {
       all.click();
-      for (let i = 0; i < 10 && all.getAttribute('aria-selected') !== 'true'; i++) await sleep(200);
+      for (let i = 0; i < 10 && !isOn(all); i++) await sleep(200);
       await sleep(500);
     }
   }
@@ -283,8 +297,8 @@
     const chip = chips().find(isGroupsChip);
     if (!chip) return false;
     chip.click();
-    for (let i = 0; i < 15 && chip.getAttribute('aria-selected') !== 'true'; i++) await sleep(200);
-    if (chip.getAttribute('aria-selected') !== 'true') return false;
+    for (let i = 0; i < 15 && !isOn(chip); i++) await sleep(200);
+    if (!isOn(chip)) return false;
     await sleep(700);
     const found = new Set();
     await waScrollTitles((row) => {
@@ -327,15 +341,18 @@
     if (selected() && !force) return { ok: true };
     const rowCount = () => document.querySelector('#pane-side [role="grid"]')?.getAttribute('aria-rowcount');
     const all = document.getElementById('all-filter');
-    if (all && all.getAttribute('aria-selected') !== 'true') {
+    if (all && !isOn(all)) {
       all.click();
-      for (let i = 0; i < 10 && all.getAttribute('aria-selected') !== 'true'; i++) await sleep(200);
+      for (let i = 0; i < 10 && !isOn(all); i++) await sleep(200);
       await sleep(500);
     }
     const allCount = rowCount();
     const chip = chips().find((b) => nameOf(b) === name);
     if (chip) {
-      chip.click();
+      for (let k = 0; k < 3 && !selected(); k++) {
+        (chips().find((b) => nameOf(b) === name) || chip).click();
+        for (let i = 0; i < 8 && !selected(); i++) await sleep(250);
+      }
     } else {
       const more = document.getElementById('additional-filters');
       if (!more) return { ok: false, reason: 'тізімдер мәзірі табылмады' };
